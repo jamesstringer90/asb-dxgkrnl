@@ -1,0 +1,11 @@
+{
+  "upstreamRepository": "https://github.com/microsoft/WSL2-Linux-Kernel.git",
+  "upstreamTag": "linux-msft-wsl-6.18.58.1",
+  "upstreamRevision": "a989171929bed4ea681be8d77333845ce1c1732a",
+  "sourcePaths": [
+    "drivers/hv/dxgkrnl",
+    "include/uapi/misc/d3dkmthk.h"
+  ],
+  "moduleVersion": "2.0.3.20261027",
+  "target": "ubuntu-26.04-amd64"
+}
