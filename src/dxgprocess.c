@@ -28,6 +28,7 @@ struct dxgprocess *dxgprocess_create(void)
 	int ret;
 	struct dxgglobal *dxgglobal = dxggbl();
 
+	lockdep_assert_held(&dxgglobal->plistmutex);
 	process = kzalloc(sizeof(struct dxgprocess), GFP_KERNEL);
 	if (process != NULL) {
 		DXG_TRACE("new dxgprocess created");
@@ -45,14 +46,11 @@ struct dxgprocess *dxgprocess_create(void)
 			kref_init(&process->process_kref);
 			kref_init(&process->process_mem_kref);
 
-			mutex_lock(&dxgglobal->plistmutex);
-			list_add_tail(&process->plistentry,
-				      &dxgglobal->plisthead);
-			mutex_unlock(&dxgglobal->plistmutex);
-
 			hmgrtable_init(&process->handle_table, process);
 			hmgrtable_init(&process->local_handle_table, process);
 			INIT_LIST_HEAD(&process->process_adapter_list_head);
+			list_add_tail(&process->plistentry,
+				      &dxgglobal->plisthead);
 		}
 	}
 	return process;

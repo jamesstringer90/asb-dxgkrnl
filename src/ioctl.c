@@ -18,6 +18,7 @@
 #include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/pid_namespace.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
 
 #include "dxgkrnl.h"
@@ -376,122 +377,71 @@ cleanup:
 
 static int
 dxgkp_enum_adapters(struct dxgprocess *process,
-		    union d3dkmt_enumadapters_filter filter,
+		    bool include_compute_only,
 		    u32 adapter_count_max,
 		    struct d3dkmt_adapterinfo *__user info_out,
-		    u32 * __user adapter_count_out)
+		    u32 __user *adapter_count_out)
 {
-	int ret = 0;
-	struct dxgadapter *entry;
-	struct d3dkmt_adapterinfo *info = NULL;
-	struct dxgadapter **adapters = NULL;
-	int adapter_count = 0;
-	int i;
 	struct dxgglobal *dxgglobal = dxggbl();
+	struct d3dkmt_adapterinfo *info;
+	struct dxgadapter *entry;
+	u32 adapter_count = 0;
+	u32 required = 0;
+	int ret = 0;
+	u32 i;
 
-	if (info_out == NULL || adapter_count_max == 0) {
-		ret = copy_to_user(adapter_count_out,
-				   &dxgglobal->num_adapters, sizeof(u32));
-		if (ret) {
-			DXG_ERR("copy_to_user faled");
-			ret = -EFAULT;
-		}
-		goto cleanup;
-	}
+	if (!info_out || !adapter_count_max)
+		return put_user(READ_ONCE(dxgglobal->num_adapters),
+				adapter_count_out);
 
-	if (adapter_count_max > 0xFFFF) {
-		DXG_ERR("too many adapters");
-		ret = -EINVAL;
-		goto cleanup;
-	}
+	if (adapter_count_max > U16_MAX)
+		return -EINVAL;
 
-	info = vzalloc(sizeof(struct d3dkmt_adapterinfo) * adapter_count_max);
-	if (info == NULL) {
-		ret = -ENOMEM;
-		goto cleanup;
-	}
-
-	adapters = vzalloc(sizeof(struct dxgadapter *) * adapter_count_max);
-	if (adapters == NULL) {
-		ret = -ENOMEM;
-		goto cleanup;
-	}
+	info = kvcalloc(adapter_count_max, sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
 
 	dxgglobal_acquire_adapter_list_lock(DXGLOCK_SHARED);
 	dxgglobal_acquire_process_adapter_lock();
 
 	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
 			    adapter_list_entry) {
-		if (entry->compute_only && !filter.include_compute_only)
+		if (entry->compute_only && !include_compute_only)
 			continue;
-		if (dxgadapter_acquire_lock_shared(entry) == 0) {
-			struct d3dkmt_adapterinfo *inf = &info[adapter_count];
-
+		if (dxgadapter_acquire_lock_shared(entry))
+			continue;
+		if (adapter_count == adapter_count_max) {
+			required = dxgglobal->num_adapters;
+			ret = -EOVERFLOW;
+		} else {
 			ret = dxgprocess_open_adapter(process, entry,
-						      &inf->adapter_handle);
-			if (ret >= 0) {
-				inf->adapter_luid = entry->luid;
-				adapters[adapter_count] = entry;
-				DXG_TRACE("adapter: %x %x:%x",
-					inf->adapter_handle.v,
-					inf->adapter_luid.b,
-					inf->adapter_luid.a);
-				adapter_count++;
-			}
-			dxgadapter_release_lock_shared(entry);
+					      &info[adapter_count].adapter_handle);
+			if (!ret)
+				info[adapter_count++].adapter_luid = entry->luid;
 		}
-		if (ret < 0)
+		dxgadapter_release_lock_shared(entry);
+		if (ret)
 			break;
 	}
 
 	dxgglobal_release_process_adapter_lock();
 	dxgglobal_release_adapter_list_lock(DXGLOCK_SHARED);
 
-	if (adapter_count > adapter_count_max) {
-		struct ntstatus status;
-
-		status.v = STATUS_BUFFER_TOO_SMALL;
-		ret = ntstatus2int(status);
-		DXG_TRACE("Too many adapters");
-		ret = copy_to_user(adapter_count_out,
-				   &dxgglobal->num_adapters, sizeof(u32));
-		if (ret) {
-			DXG_ERR("copy_to_user failed");
+	if (required) {
+		if (put_user(required, adapter_count_out))
 			ret = -EFAULT;
-		}
-		goto cleanup;
-	}
-
-	ret = copy_to_user(adapter_count_out, &adapter_count,
-			   sizeof(adapter_count));
-	if (ret) {
-		DXG_ERR("failed to copy adapter_count");
-		ret = -EFAULT;
-		goto cleanup;
-	}
-	ret = copy_to_user(info_out, info, sizeof(info[0]) * adapter_count);
-	if (ret) {
-		DXG_ERR("failed to copy adapter info");
+	} else if (!ret &&
+		   (copy_to_user(info_out, info, sizeof(*info) * adapter_count) ||
+		    put_user(adapter_count, adapter_count_out))) {
 		ret = -EFAULT;
 	}
 
-cleanup:
-
-	if (ret >= 0) {
-		DXG_TRACE("found %d adapters", adapter_count);
-		goto success;
-	}
-	if (info) {
+	if (ret)
 		for (i = 0; i < adapter_count; i++)
 			dxgprocess_close_adapter(process,
 						 info[i].adapter_handle);
-	}
-success:
-	if (info)
-		vfree(info);
-	if (adapters)
-		vfree(adapters);
 
+	kvfree(info);
 	DXG_TRACE_IOCTL_END(ret);
 	return ret;
 }
@@ -595,146 +545,32 @@ cleanup:
 static int
 dxgkio_enum_adapters(struct dxgprocess *process, void *__user inargs)
 {
+	struct d3dkmt_enumadapters2 __user *output = inargs;
 	struct d3dkmt_enumadapters2 args;
-	int ret;
-	struct dxgadapter *entry;
-	struct d3dkmt_adapterinfo *info = NULL;
-	struct dxgadapter **adapters = NULL;
-	int adapter_count = 0;
-	int i;
-	struct dxgglobal *dxgglobal = dxggbl();
 
-	ret = copy_from_user(&args, inargs, sizeof(args));
-	if (ret) {
-		DXG_ERR("failed to copy input args");
-		ret = -EFAULT;
-		goto cleanup;
+	if (copy_from_user(&args, inargs, sizeof(args)))
+		return -EFAULT;
+	if (args.adapters) {
+		if (args.num_adapters < READ_ONCE(dxggbl()->num_adapters))
+			return -EOVERFLOW;
+		if (args.num_adapters > D3DKMT_ADAPTERS_MAX)
+			return -EINVAL;
 	}
-
-	if (args.adapters == NULL) {
-		DXG_TRACE("buffer is NULL");
-		args.num_adapters = dxgglobal->num_adapters;
-		ret = copy_to_user(inargs, &args, sizeof(args));
-		if (ret) {
-			DXG_ERR("failed to copy args to user");
-			ret = -EFAULT;
-		}
-		goto cleanup;
-	}
-	if (args.num_adapters < dxgglobal->num_adapters) {
-		args.num_adapters = dxgglobal->num_adapters;
-		DXG_TRACE("buffer is too small");
-		ret = -EOVERFLOW;
-		goto cleanup;
-	}
-
-	if (args.num_adapters > D3DKMT_ADAPTERS_MAX) {
-		DXG_TRACE("too many adapters");
-		ret = -EINVAL;
-		goto cleanup;
-	}
-
-	info = vzalloc(sizeof(struct d3dkmt_adapterinfo) * args.num_adapters);
-	if (info == NULL) {
-		ret = -ENOMEM;
-		goto cleanup;
-	}
-
-	adapters = vzalloc(sizeof(struct dxgadapter *) * args.num_adapters);
-	if (adapters == NULL) {
-		ret = -ENOMEM;
-		goto cleanup;
-	}
-
-	dxgglobal_acquire_adapter_list_lock(DXGLOCK_SHARED);
-	dxgglobal_acquire_process_adapter_lock();
-
-	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
-			    adapter_list_entry) {
-		if (entry->compute_only)
-			continue;
-		if (dxgadapter_acquire_lock_shared(entry) == 0) {
-			struct d3dkmt_adapterinfo *inf = &info[adapter_count];
-
-			ret = dxgprocess_open_adapter(process, entry,
-						      &inf->adapter_handle);
-			if (ret >= 0) {
-				inf->adapter_luid = entry->luid;
-				adapters[adapter_count] = entry;
-				DXG_TRACE("adapter: %x %llx",
-					inf->adapter_handle.v,
-					*(u64 *) &inf->adapter_luid);
-				adapter_count++;
-			}
-			dxgadapter_release_lock_shared(entry);
-		}
-		if (ret < 0)
-			break;
-	}
-
-	dxgglobal_release_process_adapter_lock();
-	dxgglobal_release_adapter_list_lock(DXGLOCK_SHARED);
-
-	args.num_adapters = adapter_count;
-
-	ret = copy_to_user(inargs, &args, sizeof(args));
-	if (ret) {
-		DXG_ERR("failed to copy args to user");
-		ret = -EFAULT;
-		goto cleanup;
-	}
-	ret = copy_to_user(args.adapters, info,
-			   sizeof(info[0]) * args.num_adapters);
-	if (ret) {
-		DXG_ERR("failed to copy adapter info to user");
-		ret = -EFAULT;
-	}
-
-cleanup:
-
-	if (ret < 0) {
-		if (info) {
-			for (i = 0; i < args.num_adapters; i++) {
-				dxgprocess_close_adapter(process,
-							info[i].adapter_handle);
-			}
-		}
-	} else {
-		DXG_TRACE("found %d adapters", args.num_adapters);
-	}
-
-	if (info)
-		vfree(info);
-	if (adapters)
-		vfree(adapters);
-
-	DXG_TRACE_IOCTL_END(ret);
-	return ret;
+	return dxgkp_enum_adapters(process, false, args.num_adapters,
+				  args.adapters, &output->num_adapters);
 }
 
 static int
 dxgkio_enum_adapters3(struct dxgprocess *process, void *__user inargs)
 {
+	struct d3dkmt_enumadapters3 __user *output = inargs;
 	struct d3dkmt_enumadapters3 args;
-	int ret;
 
-	ret = copy_from_user(&args, inargs, sizeof(args));
-	if (ret) {
-		DXG_ERR("failed to copy input args");
-		ret = -EFAULT;
-		goto cleanup;
-	}
-
-	ret = dxgkp_enum_adapters(process, args.filter,
-				  args.adapter_count,
-				  args.adapters,
-				  &((struct d3dkmt_enumadapters3 *)inargs)->
-				  adapter_count);
-
-cleanup:
-
-	DXG_TRACE_IOCTL_END(ret);
-	return ret;
+	if (copy_from_user(&args, inargs, sizeof(args)))
+		return -EFAULT;
+	return dxgkp_enum_adapters(process, args.filter.include_compute_only,
+				  args.adapter_count, args.adapters,
+				  &output->adapter_count);
 }
 
 static int
