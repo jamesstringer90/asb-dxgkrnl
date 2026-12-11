@@ -119,6 +119,31 @@ int dxgk_shared_resource_info(struct file *file, u64 *adapter_luid,
 }
 EXPORT_SYMBOL_GPL(dxgk_shared_resource_info);
 
+int dxgk_get_render_adapter(u64 *adapter_luid)
+{
+	struct dxgadapter *adapter;
+	struct dxgglobal *global = dxggbl();
+	int ret = -ENODEV;
+
+	dxgglobal_acquire_adapter_list_lock(DXGLOCK_SHARED);
+	list_for_each_entry(adapter, &global->adapter_list_head,
+			    adapter_list_entry) {
+		if (adapter->compute_only || dxgadapter_acquire_lock_shared(adapter))
+			continue;
+		if (!ret) {
+			dxgadapter_release_lock_shared(adapter);
+			ret = -ENOTUNIQ;
+			break;
+		}
+		*adapter_luid = ((u64)(u32)adapter->luid.b << 32) | adapter->luid.a;
+		dxgadapter_release_lock_shared(adapter);
+		ret = 0;
+	}
+	dxgglobal_release_adapter_list_lock(DXGLOCK_SHARED);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dxgk_get_render_adapter);
+
 int dxgk_current_shared_object_info(struct file *shared_file, u32 *device_handle,
 				   u32 *object_handle, u64 *adapter_luid)
 {

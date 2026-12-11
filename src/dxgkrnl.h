@@ -670,6 +670,7 @@ struct dxgsharedresource {
 struct dxgsharedresource *dxgsharedresource_create(struct dxgadapter *adapter);
 int dxgk_shared_resource_info(struct file *file, u64 *adapter_luid,
 			     void **identity);
+int dxgk_get_render_adapter(u64 *adapter_luid);
 int dxgk_current_shared_object_info(struct file *shared_file, u32 *device_handle,
 				   u32 *object_handle, u64 *adapter_luid);
 void dxgsharedresource_destroy(struct kref *refcount);

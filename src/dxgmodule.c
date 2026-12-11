@@ -974,5 +974,5 @@ module_exit(dxg_drv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
-MODULE_VERSION("2.0.3.20261211");
+MODULE_VERSION("2.0.4.20261211");
 MODULE_INFO(upstream, "microsoft/WSL2-Linux-Kernel@a989171929bed4ea681be8d77333845ce1c1732a");
