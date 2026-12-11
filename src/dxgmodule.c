@@ -348,7 +348,7 @@ static void dxgglobal_stop_adapters(void)
  * Returns dxgprocess for the current executing process.
  * Creates dxgprocess if it doesn't exist.
  */
-static struct dxgprocess *dxgglobal_get_current_process(void)
+struct dxgprocess *dxgprocess_get_current(bool create)
 {
 	/*
 	 * Find the DXG process for the current process.
@@ -374,10 +374,16 @@ static struct dxgprocess *dxgglobal_get_current_process(void)
 	}
 	mutex_unlock(&dxgglobal->plistmutex);
 
-	if (process == NULL)
+	if (process == NULL && create)
 		process = dxgprocess_create();
 
 	return process;
+}
+
+void dxgprocess_put(struct dxgprocess *process)
+{
+	kref_put(&process->process_kref, dxgprocess_release);
+	kref_put(&process->process_mem_kref, dxgprocess_mem_release);
 }
 
 /*
@@ -392,7 +398,7 @@ static int dxgk_open(struct inode *n, struct file *f)
 	DXG_TRACE("%p %d %d", f, current->pid, current->tgid);
 
 	/* Find/create a dxgprocess structure for this process */
-	process = dxgglobal_get_current_process();
+	process = dxgprocess_get_current(true);
 
 	if (process) {
 		f->private_data = process;
@@ -414,8 +420,7 @@ static int dxgk_release(struct inode *n, struct file *f)
 	if (process == NULL)
 		return -EINVAL;
 
-	kref_put(&process->process_kref, dxgprocess_release);
-	kref_put(&process->process_mem_kref, dxgprocess_mem_release);
+	dxgprocess_put(process);
 
 	f->private_data = NULL;
 	return 0;
@@ -969,5 +974,5 @@ module_exit(dxg_drv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
-MODULE_VERSION("2.0.3.20261027");
+MODULE_VERSION("2.0.3.20261211");
 MODULE_INFO(upstream, "microsoft/WSL2-Linux-Kernel@a989171929bed4ea681be8d77333845ce1c1732a");

@@ -17,6 +17,7 @@
 #include <linux/sync_file.h>
 
 int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs);
+struct file *dxgk_export_sync_file(u32 device, u32 fence, u64 value);
 int dxgkio_wait_sync_file(struct dxgprocess *process, void *__user inargs);
 int dxgkio_open_syncobj_from_syncfile(struct dxgprocess *p, void *__user args);
 

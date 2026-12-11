@@ -6,6 +6,6 @@
     "drivers/hv/dxgkrnl",
     "include/uapi/misc/d3dkmthk.h"
   ],
-  "moduleVersion": "2.0.3.20261027",
+  "moduleVersion": "2.0.3.20261211",
   "target": "ubuntu-26.04-amd64"
 }

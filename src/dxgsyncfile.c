@@ -30,6 +30,7 @@
 #include <linux/fs.h>
 #include <linux/anon_inodes.h>
 #include <linux/mman.h>
+#include <linux/module.h>
 
 #include "dxgkrnl.h"
 #include "dxgvmbus.h"
@@ -47,32 +48,17 @@ static struct dxgsyncpoint *to_syncpoint(struct dma_fence *fence)
 	return container_of(fence, struct dxgsyncpoint, base);
 }
 
-int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
+static struct file *dxgk_create_sync_file(struct dxgprocess *process,
+					  struct d3dkmt_createsyncfile args)
 {
-	struct d3dkmt_createsyncfile args;
 	struct dxgsyncpoint *pt = NULL;
 	int ret = 0;
-	int fd;
 	struct sync_file *sync_file = NULL;
 	struct dxgdevice *device = NULL;
 	struct dxgadapter *adapter = NULL;
 	struct dxgsyncobject *syncobj = NULL;
 	struct d3dkmt_waitforsynchronizationobjectfromcpu waitargs = {};
 	bool device_lock_acquired = false;
-
-	fd = get_unused_fd_flags(O_CLOEXEC);
-	if (fd < 0) {
-		DXG_ERR("get_unused_fd_flags failed: %d", fd);
-		ret = fd;
-		goto cleanup;
-	}
-
-	ret = copy_from_user(&args, inargs, sizeof(args));
-	if (ret) {
-		DXG_ERR("failed to copy input args");
-		ret = -EFAULT;
-		goto cleanup;
-	}
 
 	device = dxgprocess_device_by_handle(process, args.device);
 	if (device == NULL) {
@@ -108,6 +94,7 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 	pt->hdr.event_type = dxghostevent_dma_fence;
 	dxgglobal_add_host_event(&pt->hdr);
 
+	__module_get(THIS_MODULE);
 	dma_fence_init(&pt->base, &dxgdmafence_ops, &pt->lock,
 		       pt->context, args.fence_value);
 
@@ -128,11 +115,11 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 		syncobj = NULL;
 		DXG_ERR("invalid syncobj handle %x", args.monitored_fence.v);
 		ret = -EINVAL;
+	} else if (syncobj->shared) {
+		kref_get(&syncobj->syncobj_kref);
+		pt->shared_syncobj = syncobj->shared_owner;
 	} else {
-		if (syncobj->shared) {
-			kref_get(&syncobj->syncobj_kref);
-			pt->shared_syncobj = syncobj->shared_owner;
-		}
+		syncobj = NULL;
 	}
 	hmgrtable_unlock(&process->handle_table, DXGLOCK_SHARED);
 
@@ -153,23 +140,11 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 	ret = dxgvmb_send_wait_sync_object_cpu(process, adapter,
 					       &waitargs, false,
 					       pt->hdr.event_id);
-	if (ret < 0) {
+	if (ret < 0)
 		DXG_ERR("dxgvmb_send_wait_sync_object_cpu failed");
-		goto cleanup;
-	}
-
-	args.sync_file_handle = (u64)fd;
-	ret = copy_to_user(inargs, &args, sizeof(args));
-	if (ret) {
-		DXG_ERR("failed to copy output args");
-		ret = -EFAULT;
-		goto cleanup;
-	}
-
-	fd_install(fd, sync_file->file);
 
 cleanup:
-	if (syncobj && syncobj->shared)
+	if (syncobj)
 		kref_put(&syncobj->syncobj_kref, dxgsyncobject_release);
 	if (adapter)
 		dxgadapter_release_lock_shared(adapter);
@@ -178,7 +153,7 @@ cleanup:
 			dxgdevice_release_lock_shared(device);
 		kref_put(&device->device_kref, dxgdevice_release);
 	}
-	if (ret) {
+	if (ret < 0) {
 		if (sync_file) {
 			fput(sync_file->file);
 			/* sync_file_release will destroy dma_fence */
@@ -186,9 +161,55 @@ cleanup:
 		}
 		if (pt)
 			dma_fence_put(&pt->base);
-		if (fd >= 0)
-			put_unused_fd(fd);
+		return ERR_PTR(ret);
 	}
+	return sync_file->file;
+}
+
+struct file *dxgk_export_sync_file(u32 device, u32 fence, u64 value)
+{
+	struct d3dkmt_createsyncfile args = {
+		.device.v = device,
+		.monitored_fence.v = fence,
+		.fence_value = value,
+	};
+	struct dxgprocess *process = dxgprocess_get_current(false);
+	struct file *file;
+
+	if (!process)
+		return ERR_PTR(-ENODEV);
+	file = dxgk_create_sync_file(process, args);
+	dxgprocess_put(process);
+	return file;
+}
+EXPORT_SYMBOL_GPL(dxgk_export_sync_file);
+
+int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
+{
+	struct d3dkmt_createsyncfile args;
+	struct file *file;
+	int ret = 0;
+	int fd;
+
+	if (copy_from_user(&args, inargs, sizeof(args)))
+		return -EFAULT;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+	file = dxgk_create_sync_file(process, args);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+	} else {
+		args.sync_file_handle = (u64)fd;
+		if (copy_to_user(inargs, &args, sizeof(args))) {
+			ret = -EFAULT;
+			fput(file);
+		} else {
+			fd_install(fd, file);
+		}
+	}
+	if (ret)
+		put_unused_fd(fd);
 	DXG_TRACE_IOCTL_END(ret);
 	return ret;
 }
@@ -454,6 +475,7 @@ static void dxgdmafence_release(struct dma_fence *fence)
 		dxgsharedsyncobj_put(syncpoint->shared_syncobj);
 
 	kfree(syncpoint);
+	module_put(THIS_MODULE);
 }
 
 static bool dxgdmafence_signaled(struct dma_fence *fence)

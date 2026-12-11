@@ -119,11 +119,8 @@ int dxgk_shared_resource_info(struct file *file, u64 *adapter_luid,
 }
 EXPORT_SYMBOL_GPL(dxgk_shared_resource_info);
 
-extern const struct file_operations dxgk_fops;
-
-int dxgk_shared_object_info(struct file *dxg_file, struct file *shared_file,
-			   u32 *device_handle, u32 *object_handle,
-			   u64 *adapter_luid)
+int dxgk_current_shared_object_info(struct file *shared_file, u32 *device_handle,
+				   u32 *object_handle, u64 *adapter_luid)
 {
 	struct dxgprocess *process;
 	struct dxgdevice *device = NULL;
@@ -135,14 +132,12 @@ int dxgk_shared_object_info(struct file *dxg_file, struct file *shared_file,
 	bool resource;
 	int ret;
 
-	if (dxg_file->f_op != &dxgk_fops)
-		return -EINVAL;
-	process = dxg_file->private_data;
-	if (process->tgid != current->tgid)
-		return -EPERM;
 	resource = shared_file->f_op == &dxg_resource_fops;
 	if (!resource && shared_file->f_op != &dxg_syncobj_fops)
 		return -EINVAL;
+	process = dxgprocess_get_current(false);
+	if (!process)
+		return -ENODEV;
 
 	hmgrtable_lock(&process->handle_table, DXGLOCK_SHARED);
 	while (hmgrtable_next_entry(&process->handle_table, &index, &type,
@@ -178,8 +173,10 @@ int dxgk_shared_object_info(struct file *dxg_file, struct file *shared_file,
 		device = NULL;
 	}
 	hmgrtable_unlock(&process->handle_table, DXGLOCK_SHARED);
-	if (!device)
-		return -ENOENT;
+	if (!device) {
+		ret = -ENOENT;
+		goto out_process;
+	}
 
 	ret = dxgdevice_acquire_lock_shared(device);
 	if (ret)
@@ -196,9 +193,11 @@ int dxgk_shared_object_info(struct file *dxg_file, struct file *shared_file,
 	dxgdevice_release_lock_shared(device);
 out_device:
 	kref_put(&device->device_kref, dxgdevice_release);
+out_process:
+	dxgprocess_put(process);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(dxgk_shared_object_info);
+EXPORT_SYMBOL_GPL(dxgk_current_shared_object_info);
 
 static int dxgkio_open_adapter_from_luid(struct dxgprocess *process,
 					void *__user inargs)

@@ -404,6 +404,8 @@ struct dxgprocess {
 };
 
 struct dxgprocess *dxgprocess_create(void);
+struct dxgprocess *dxgprocess_get_current(bool create);
+void dxgprocess_put(struct dxgprocess *process);
 void dxgprocess_destroy(struct dxgprocess *process);
 void dxgprocess_release(struct kref *refcount);
 void dxgprocess_mem_release(struct kref *refcount);
@@ -668,9 +670,8 @@ struct dxgsharedresource {
 struct dxgsharedresource *dxgsharedresource_create(struct dxgadapter *adapter);
 int dxgk_shared_resource_info(struct file *file, u64 *adapter_luid,
 			     void **identity);
-int dxgk_shared_object_info(struct file *dxg_file, struct file *shared_file,
-			   u32 *device_handle, u32 *object_handle,
-			   u64 *adapter_luid);
+int dxgk_current_shared_object_info(struct file *shared_file, u32 *device_handle,
+				   u32 *object_handle, u64 *adapter_luid);
 void dxgsharedresource_destroy(struct kref *refcount);
 void dxgsharedresource_add_resource(struct dxgsharedresource *sres,
 				    struct dxgresource *res);
