@@ -889,7 +889,8 @@ void dxgallocation_stop(struct dxgallocation *alloc)
 	}
 	dxgprocess_ht_lock_exclusive_down(alloc->process);
 	if (alloc->cpu_address_mapped) {
-		dxg_unmap_iospace(alloc->cpu_address,
+		dxg_unmap_iospace(alloc->process, &alloc->mapping_file,
+				  alloc->cpu_address,
 				  alloc->num_pages << PAGE_SHIFT);
 		alloc->cpu_address_mapped = false;
 		alloc->cpu_address = NULL;
@@ -959,7 +960,8 @@ void dxgpagingqueue_stop(struct dxgpagingqueue *pqueue)
 	int ret;
 
 	if (pqueue->mapped_address) {
-		ret = dxg_unmap_iospace(pqueue->mapped_address, PAGE_SIZE);
+		ret = dxg_unmap_iospace(pqueue->process, &pqueue->mapping_file,
+				  pqueue->mapped_address, PAGE_SIZE);
 		DXG_TRACE("fence is unmapped %d %p",
 			ret, pqueue->mapped_address);
 		pqueue->mapped_address = NULL;
@@ -1293,7 +1295,8 @@ void dxgsyncobject_stop(struct dxgsyncobject *syncobj)
 		DXG_TRACE("Stopping syncobj");
 		if (syncobj->monitored_fence || syncobj->native_fence) {
 			if (syncobj->mapped_address) {
-				ret = dxg_unmap_iospace(syncobj->mapped_address,
+				ret = dxg_unmap_iospace(syncobj->process, &syncobj->mapping_file,
+				  syncobj->mapped_address,
 							PAGE_SIZE);
 				DXG_TRACE("unmap fence %d %p",
 					ret, syncobj->mapped_address);
@@ -1357,7 +1360,8 @@ void dxghwqueue_destroy(struct dxgprocess *process, struct dxghwqueue *hwqueue)
 	hmgrtable_unlock(&process->handle_table, DXGLOCK_EXCL);
 
 	if (hwqueue->progress_fence_mapped_address) {
-		dxg_unmap_iospace(hwqueue->progress_fence_mapped_address,
+		dxg_unmap_iospace(process, &hwqueue->mapping_file,
+				  hwqueue->progress_fence_mapped_address,
 				  PAGE_SIZE);
 		hwqueue->progress_fence_mapped_address = NULL;
 	}

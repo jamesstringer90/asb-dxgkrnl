@@ -875,7 +875,10 @@ struct dxgkvmb_command_escape {
 	struct d3dddi_escapeflags	flags;
 	u32				priv_drv_data_size;
 	struct d3dkmthandle		context;
-	u8				priv_drv_data[1];
+	union {
+		u8			first_byte;
+		DECLARE_FLEX_ARRAY(u8, priv_drv_data);
+	};
 };
 
 struct dxgkvmb_command_queryvideomemoryinfo {

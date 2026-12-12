@@ -32,9 +32,8 @@ struct dxgprocess *dxgprocess_create(void)
 	process = kzalloc(sizeof(struct dxgprocess), GFP_KERNEL);
 	if (process != NULL) {
 		DXG_TRACE("new dxgprocess created");
-		process->pid = current->pid;
 		process->tgid = current->tgid;
-		process->vpid = task_pid_vnr(current);
+		process->vpid = task_tgid_vnr(current);
 		process->nspid = task_active_pid_ns(current);
 		ret = dxgvmb_send_create_process(process);
 		if (ret < 0) {
@@ -42,6 +41,8 @@ struct dxgprocess *dxgprocess_create(void)
 			kfree(process);
 			process = NULL;
 		} else {
+			process->owner_mm = current->mm;
+			mmgrab(process->owner_mm);
 			INIT_LIST_HEAD(&process->plistentry);
 			kref_init(&process->process_kref);
 			kref_init(&process->process_mem_kref);
@@ -131,6 +132,7 @@ void dxgprocess_mem_release(struct kref *refcount)
 	struct dxgprocess *process;
 
 	process = container_of(refcount, struct dxgprocess, process_mem_kref);
+	mmdrop(process->owner_mm);
 	kfree(process);
 }
 
@@ -166,6 +168,8 @@ int dxgprocess_open_adapter(struct dxgprocess *process,
 	struct d3dkmthandle handle;
 
 	h->v = 0;
+	if (process->render_adapter && process->render_adapter != adapter)
+		return -ENODEV;
 	adapter_info = dxgprocess_get_adapter_info(process, adapter);
 	if (adapter_info == NULL) {
 		DXG_TRACE("creating new process adapter info");

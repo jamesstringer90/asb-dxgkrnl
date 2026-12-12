@@ -4157,7 +4157,8 @@ dxgkio_unlock2(struct dxgprocess *process, void *__user inargs)
 				if (alloc->cpu_address_refcount != 0) {
 					done = true;
 				} else {
-					dxg_unmap_iospace(alloc->cpu_address,
+					dxg_unmap_iospace(process, &alloc->mapping_file,
+				  alloc->cpu_address,
 						alloc->num_pages << PAGE_SHIFT);
 					alloc->cpu_address_mapped = false;
 					alloc->cpu_address = NULL;
@@ -5835,6 +5836,201 @@ cleanup:
 	return ret;
 }
 
+enum asb_render_message {
+	ASB_RESERVE_SURFACE = 17,
+	ASB_CANCEL_SURFACE = 18,
+	ASB_RPC_INFO = 20,
+	ASB_RPC_CALL = 21,
+	ASB_CLOCK_ANCHOR = 27,
+	ASB_NATIVE_SHARE_OPEN = 39,
+};
+
+static struct dxgprocess *render_process(struct dxg_render_client *client)
+{
+	struct dxgprocess *process = container_of(client, struct dxgprocess, render);
+
+	if (process->tgid != current->tgid || process->owner_mm != current->mm)
+		return ERR_PTR(-EACCES);
+	if (!dxgadapter_is_active(process->render_adapter))
+		return ERR_PTR(-ENODEV);
+	return process;
+}
+
+static int render_control(struct dxg_render_client *client, u32 device_handle,
+			  u32 bytes, void *payload)
+{
+	struct dxgprocess *process = render_process(client);
+	struct dxgdevice *device;
+	struct dxgadapter *adapter;
+	struct {
+		u64 magic;
+		u32 version, type;
+		u64 epoch, client, sequence;
+		u32 status, reserved;
+		u64 object, value;
+	} *message = payload;
+	struct d3dkmt_escape control = {
+		.device.v = device_handle,
+		.type = _D3DKMT_ESCAPE_DRIVERPRIVATE,
+		.priv_drv_data = payload,
+		.priv_drv_data_size = bytes,
+	};
+	int ret;
+
+	if (IS_ERR(process))
+		return PTR_ERR(process);
+	if (bytes < sizeof(*message) || message->magic != 0x314c5443425341ULL ||
+	    message->version != 7 || message->status || message->reserved ||
+	    !message->client)
+		return -EINVAL;
+	switch (message->type) {
+	case ASB_RESERVE_SURFACE:
+	case ASB_CANCEL_SURFACE:
+	case ASB_NATIVE_SHARE_OPEN:
+		if (bytes != 128 || !message->epoch || message->sequence)
+			return -EINVAL;
+		break;
+	case ASB_RPC_INFO:
+		if (bytes != 64 || message->epoch || message->sequence ||
+		    message->object || message->value)
+			return -EINVAL;
+		break;
+	case ASB_RPC_CALL:
+	case ASB_CLOCK_ANCHOR:
+		if (bytes != (message->type == ASB_RPC_CALL ? 64 : 96) ||
+		    !message->epoch || !message->sequence)
+			return -EINVAL;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	device = dxgprocess_device_by_handle(process, control.device);
+	if (!device)
+		return -EINVAL;
+	adapter = device->adapter;
+	ret = adapter == process->render_adapter ?
+		dxgadapter_acquire_lock_shared(adapter) : -ENODEV;
+	if (!ret) {
+		control.adapter = adapter->host_handle;
+		ret = dxgvmb_send_escape(process, adapter, &control, false);
+		dxgadapter_release_lock_shared(adapter);
+	}
+	kref_put(&device->device_kref, dxgdevice_release);
+	return ret;
+}
+
+static int render_submit(struct dxg_render_client *client, u32 operation,
+			 u32 size, void __user *args)
+{
+	struct dxgprocess *process = render_process(client);
+
+	if (IS_ERR(process))
+		return PTR_ERR(process);
+	if (!args)
+		return -EINVAL;
+
+#define RENDER_OP(type, handler) \
+	case _IOC_NR(type): \
+		return size == _IOC_SIZE(type) ? handler(process, args) : -EINVAL
+	switch (operation) {
+	RENDER_OP(LX_DXOPENADAPTERFROMLUID, dxgkio_open_adapter_from_luid);
+	RENDER_OP(LX_DXCREATEDEVICE, dxgkio_create_device);
+	RENDER_OP(LX_DXCREATECONTEXTVIRTUAL, dxgkio_create_context_virtual);
+	RENDER_OP(LX_DXDESTROYCONTEXT, dxgkio_destroy_context);
+	RENDER_OP(LX_DXCREATEALLOCATION, dxgkio_create_allocation);
+	RENDER_OP(LX_DXCREATEPAGINGQUEUE, dxgkio_create_paging_queue);
+	RENDER_OP(LX_DXQUERYADAPTERINFO, dxgkio_query_adapter_info);
+	RENDER_OP(LX_DXQUERYVIDEOMEMORYINFO, dxgkio_query_vidmem_info);
+	RENDER_OP(LX_DXGETDEVICESTATE, dxgkio_get_device_state);
+	RENDER_OP(LX_DXCREATESYNCHRONIZATIONOBJECT, dxgkio_create_sync_object);
+	RENDER_OP(LX_DXDESTROYALLOCATION2, dxgkio_destroy_allocation);
+	RENDER_OP(LX_DXENUMADAPTERS2, dxgkio_enum_adapters);
+	RENDER_OP(LX_DXCLOSEADAPTER, dxgkio_close_adapter);
+	RENDER_OP(LX_DXDESTROYDEVICE, dxgkio_destroy_device);
+	RENDER_OP(LX_DXDESTROYPAGINGQUEUE, dxgkio_destroy_paging_queue);
+	RENDER_OP(LX_DXDESTROYSYNCHRONIZATIONOBJECT, dxgkio_destroy_sync_object);
+	RENDER_OP(LX_DXLOCK2, dxgkio_lock2);
+	RENDER_OP(LX_DXSETCONTEXTINPROCESSSCHEDULINGPRIORITY, dxgkio_set_context_process_scheduling_priority);
+	RENDER_OP(LX_DXSIGNALSYNCHRONIZATIONOBJECTFROMCPU, dxgkio_signal_sync_object_cpu);
+	RENDER_OP(LX_DXSIGNALSYNCHRONIZATIONOBJECTFROMGPU2, dxgkio_signal_sync_object_gpu2);
+	RENDER_OP(LX_DXUNLOCK2, dxgkio_unlock2);
+	RENDER_OP(LX_DXWAITFORSYNCHRONIZATIONOBJECTFROMCPU, dxgkio_wait_sync_object_cpu);
+	RENDER_OP(LX_DXWAITFORSYNCHRONIZATIONOBJECTFROMGPU, dxgkio_wait_sync_object_gpu);
+	RENDER_OP(LX_DXQUERYCLOCKCALIBRATION, dxgkio_query_clock_calibration);
+	RENDER_OP(LX_DXENUMADAPTERS3, dxgkio_enum_adapters3);
+	RENDER_OP(LX_DXSHAREOBJECTS, dxgkio_share_objects);
+	RENDER_OP(LX_DXOPENSYNCOBJECTFROMNTHANDLE2, dxgkio_open_sync_object_nt);
+	RENDER_OP(LX_DXQUERYRESOURCEINFOFROMNTHANDLE, dxgkio_query_resource_info_nt);
+	RENDER_OP(LX_DXOPENRESOURCEFROMNTHANDLE, dxgkio_open_resource_nt);
+	RENDER_OP(LX_ISFEATUREENABLED, dxgkio_is_feature_enabled);
+	default:
+		return -EOPNOTSUPP;
+	}
+#undef RENDER_OP
+}
+
+static void render_close(struct dxg_render_client *client)
+{
+	struct dxgprocess *process = container_of(client, struct dxgprocess, render);
+	struct dxgadapter *adapter = process->render_adapter;
+
+	dxgglobal_acquire_process_adapter_lock();
+	process->render_adapter = NULL;
+	dxgglobal_release_process_adapter_lock();
+	kref_put(&adapter->adapter_kref, dxgadapter_release);
+	dxgprocess_put(process);
+}
+
+struct dxg_render_client *dxgk_render_open(void)
+{
+	static const guid_t instance =
+		GUID_INIT(0x53420001, 0x0041, 0, 0x80, 0, 0, 0, 0, 0, 0, 1);
+	struct dxgglobal *global = dxggbl();
+	struct dxgprocess *process;
+	struct dxgadapter *adapter;
+	int ret = -ENODEV;
+
+	if (!current->mm)
+		return ERR_PTR(-EACCES);
+	process = dxgprocess_get_current(true);
+	if (!process)
+		return ERR_PTR(-ENOMEM);
+	dxgglobal_acquire_adapter_list_lock(DXGLOCK_SHARED);
+	dxgglobal_acquire_process_adapter_lock();
+	if (process->render_adapter) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!list_is_singular(&global->adapter_list_head))
+		goto out;
+	adapter = list_first_entry(&global->adapter_list_head, struct dxgadapter,
+				   adapter_list_entry);
+	if (adapter->compute_only || !guid_equal(&adapter->channel_id, &instance) ||
+	    dxgadapter_acquire_lock_shared(adapter))
+		goto out;
+	if (adapter->hv_dev &&
+	    guid_equal(&adapter->hv_dev->channel->offermsg.offer.if_instance,
+		       &instance)) {
+		kref_get(&adapter->adapter_kref);
+		process->render_adapter = adapter;
+		process->render.submit = render_submit;
+		process->render.control = render_control;
+		process->render.close = render_close;
+		ret = 0;
+	}
+	dxgadapter_release_lock_shared(adapter);
+out:
+	dxgglobal_release_process_adapter_lock();
+	dxgglobal_release_adapter_list_lock(DXGLOCK_SHARED);
+	if (ret) {
+		dxgprocess_put(process);
+		return ERR_PTR(ret);
+	}
+	return &process->render;
+}
+EXPORT_SYMBOL_GPL(dxgk_render_open);
+
 static struct ioctl_desc ioctls[] = {
 /* 0x00 */	{},
 /* 0x01 */	{dxgkio_open_adapter_from_luid, LX_DXOPENADAPTERFROMLUID},
@@ -5957,7 +6153,7 @@ static int dxgk_ioctl(struct file *f, unsigned int p1, unsigned long p2)
 		return -ENOTTY;
 	}
 	process = (struct dxgprocess *)f->private_data;
-	if (process->tgid != current->tgid) {
+	if (process->tgid != current->tgid || process->owner_mm != current->mm) {
 		DXG_ERR("Call from a wrong process: %d %d",
 			process->tgid, current->tgid);
 		return -ENOTTY;

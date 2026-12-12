@@ -17,6 +17,8 @@
 #include <linux/eventfd.h>
 #include <linux/hyperv.h>
 #include <linux/mman.h>
+#include <linux/file.h>
+#include <linux/shmem_fs.h>
 #include <linux/delay.h>
 #include <linux/pagemap.h>
 #include <linux/vmalloc.h>
@@ -568,30 +570,37 @@ static int check_iospace_address(unsigned long address, u32 size)
 	return 0;
 }
 
-int dxg_unmap_iospace(void *va, u32 size)
+int dxg_unmap_iospace(struct dxgprocess *process, struct file **mapping_file,
+		      void *va, u32 size)
 {
+	struct file *file = *mapping_file;
 	int ret = 0;
 
-	DXG_TRACE("Unmapping io space: %p %x", va, size);
+	if (!file)
+		return -EINVAL;
+	*mapping_file = NULL;
+	if (current->mm == process->owner_mm) {
+		struct vm_area_struct *vma;
+		bool owned;
 
-	/*
-	 * When an app calls exit(), dxgkrnl is called to close the device
-	 * with current->mm equal to NULL.
-	 */
-	if (current->mm) {
-		ret = vm_munmap((unsigned long)va, size);
-		if (ret) {
-			DXG_ERR("vm_munmap failed %d", ret);
-			return -ENOTRECOVERABLE;
-		}
+		mmap_read_lock(current->mm);
+		vma = vma_lookup(current->mm, (unsigned long)va);
+		owned = vma && vma->vm_file == file &&
+			vma->vm_start == (unsigned long)va && vma->vm_end - vma->vm_start == size;
+		mmap_read_unlock(current->mm);
+		if (owned)
+			ret = vm_munmap((unsigned long)va, size);
 	}
-	return 0;
+	unmap_mapping_range(file->f_mapping, 0, 0, 1);
+	fput(file);
+	return ret;
 }
 
-static u8 *dxg_map_iospace(u64 iospace_address, u32 size,
-			   unsigned long protection, bool cached)
+static u8 *dxg_map_iospace(struct file **mapping_file, u64 iospace_address,
+			   u32 size, unsigned long protection, bool cached)
 {
 	struct vm_area_struct *vma;
+	struct file *file;
 	unsigned long va;
 	int ret = 0;
 
@@ -602,15 +611,20 @@ static u8 *dxg_map_iospace(u64 iospace_address, u32 size,
 		return NULL;
 	}
 
-	va = vm_mmap(NULL, 0, size, protection, MAP_SHARED | MAP_ANONYMOUS, 0);
+	file = shmem_file_setup("dxg", size, mk_vma_flags(VMA_NORESERVE_BIT));
+	if (IS_ERR(file))
+		return NULL;
+	va = vm_mmap(file, 0, size, protection, MAP_SHARED, 0);
 	if ((long)va <= 0) {
 		DXG_ERR("vm_mmap failed %lx %d", va, size);
+		fput(file);
 		return NULL;
 	}
 
 	mmap_write_lock(current->mm);
-	vma = find_vma(current->mm, (unsigned long)va);
-	if (vma) {
+	vma = vma_lookup(current->mm, va);
+	if (vma && vma->vm_file == file && vma->vm_start == va &&
+	    vma->vm_end - va == size) {
 		pgprot_t prot = vma->vm_page_prot;
 
 		if (!(protection & PROT_WRITE))
@@ -619,19 +633,23 @@ static u8 *dxg_map_iospace(u64 iospace_address, u32 size,
 			prot = pgprot_writecombine(prot);
 		DXG_TRACE("vma: %lx %lx %lx",
 			vma->vm_start, vma->vm_end, va);
-		vma->vm_pgoff = iospace_address >> PAGE_SHIFT;
-		ret = io_remap_pfn_range(vma, vma->vm_start, vma->vm_pgoff,
+		vm_flags_set(vma, VM_DONTCOPY);
+		ret = io_remap_pfn_range(vma, va, iospace_address >> PAGE_SHIFT,
 					 size, prot);
 		if (ret)
 			DXG_ERR("io_remap_pfn_range failed: %d", ret);
+		else
+			*mapping_file = file;
 	} else {
 		DXG_ERR("failed to find vma: %p %lx", vma, va);
-		ret = -ENOMEM;
+		ret = -ESTALE;
 	}
 	mmap_write_unlock(current->mm);
 
 	if (ret) {
-		dxg_unmap_iospace((void *)va, size);
+		if (ret != -ESTALE)
+			vm_munmap(va, size);
+		fput(file);
 		return NULL;
 	}
 	DXG_TRACE("Mapped VA: %lx", va);
@@ -696,7 +714,7 @@ int dxgvmb_send_create_process(struct dxgprocess *process)
 
 	command_vm_to_host_init1(&command->hdr, DXGK_VMBCOMMAND_CREATEPROCESS);
 	command->process = process;
-	command->process_id = process->pid;
+	command->process_id = process->tgid;
 	command->linux_process = 1;
 	s[0] = 0;
 	get_task_comm(s, current);
@@ -848,7 +866,8 @@ int dxgvmb_send_open_native_fence_object_nt(struct dxgprocess *process,
 	} else {
 
 		DXG_TRACE("DEFAULT fence: Creating ReadOnly CPU mapping");
-		va = dxg_map_iospace(result.current_value_physical_address,
+		va = dxg_map_iospace(&syncobj->mapping_file,
+				result.current_value_physical_address,
 				     PAGE_SIZE, PROT_READ, true);
 		if (va == NULL) {
 			DXG_ERR("MEMORY MAPPING FAILED: Physical Address = 0x%016llx",
@@ -896,7 +915,7 @@ cleanup:
 		DXG_TRACE("Native fence open cleanup: Unmapping VA=0x%p, PhysAddr=0x%016llx",
 			va, result.current_value_physical_address);
 
-		dxg_unmap_iospace(va, PAGE_SIZE);
+		dxg_unmap_iospace(process, &syncobj->mapping_file, va, PAGE_SIZE);
 		syncobj->mapped_address = NULL;
 
 		args->native_fence_mapping.current_value_cpu_va = NULL;
@@ -956,7 +975,8 @@ int dxgvmb_send_open_sync_object_nt(struct dxgprocess *process,
 
 		if (!args->flags.no_signal)
 			protection |= PROT_WRITE;
-		va = dxg_map_iospace(result.guest_cpu_physical_address,
+		va = dxg_map_iospace(&syncobj->mapping_file,
+				result.guest_cpu_physical_address,
 				     PAGE_SIZE, protection, true);
 		if (va == NULL) {
 			ret = -ENOMEM;
@@ -1481,7 +1501,8 @@ int dxgvmb_send_create_paging_queue(struct dxgprocess *process,
 	args->paging_queue = result.paging_queue;
 	args->sync_object = result.sync_object;
 	args->fence_cpu_virtual_address =
-	    dxg_map_iospace(result.fence_storage_physical_address, PAGE_SIZE,
+	    dxg_map_iospace(&pqueue->mapping_file,
+				result.fence_storage_physical_address, PAGE_SIZE,
 			    PROT_READ | PROT_WRITE, true);
 	if (args->fence_cpu_virtual_address == NULL) {
 		ret = -ENOMEM;
@@ -3055,7 +3076,8 @@ int dxgvmb_send_create_native_fence(struct dxgprocess *process,
 	} else {
 
 		DXG_TRACE("DEFAULT fence: Creating ReadOnly CPU mapping");
-		va = dxg_map_iospace(result.current_value_physical_address, PAGE_SIZE,
+		va = dxg_map_iospace(&syncobj->mapping_file,
+				result.current_value_physical_address, PAGE_SIZE,
 				     PROT_READ, true);
 		if (va == NULL) {
 			DXG_ERR("MEMORY MAPPING FAILED: Physical Address = 0x%016llx",
@@ -3108,7 +3130,7 @@ cleanup:
 		DXG_TRACE("Native fence create cleanup: Unmapping VA=0x%p, PhysAddr=0x%016llx",
 			va, result.current_value_physical_address);
 
-		dxg_unmap_iospace(va, PAGE_SIZE);
+		dxg_unmap_iospace(process, &syncobj->mapping_file, va, PAGE_SIZE);
 		syncobj->mapped_address = NULL;
 
 		args->info.native_fence_mapping.current_value_cpu_va = NULL;
@@ -3159,7 +3181,8 @@ dxgvmb_send_create_sync_object(struct dxgprocess *process,
 	}
 
 	if (syncobj->monitored_fence) {
-		va = dxg_map_iospace(result.fence_storage_address, PAGE_SIZE,
+		va = dxg_map_iospace(&syncobj->mapping_file,
+				result.fence_storage_address, PAGE_SIZE,
 				     PROT_READ | PROT_WRITE, true);
 		if (va == NULL) {
 			ret = -ENOMEM;
@@ -3448,7 +3471,8 @@ int dxgvmb_send_lock2(struct dxgprocess *process,
 		} else {
 			u64 offset = (u64)result.cpu_visible_buffer_offset;
 
-			args->data = dxg_map_iospace(offset,
+			args->data = dxg_map_iospace(&alloc->mapping_file,
+				offset,
 					alloc->num_pages << PAGE_SHIFT,
 					PROT_READ | PROT_WRITE, alloc->cached);
 			if (args->data) {
@@ -3467,7 +3491,8 @@ int dxgvmb_send_lock2(struct dxgprocess *process,
 				ret = -EFAULT;
 				alloc->cpu_address_refcount--;
 				if (alloc->cpu_address_refcount == 0) {
-					dxg_unmap_iospace(alloc->cpu_address,
+					dxg_unmap_iospace(process, &alloc->mapping_file,
+				  alloc->cpu_address,
 					   alloc->num_pages << PAGE_SHIFT);
 					alloc->cpu_address_mapped = false;
 					alloc->cpu_address = NULL;
@@ -4004,7 +4029,8 @@ int dxgvmb_send_create_hwqueue(struct dxgprocess *process,
 	}
 
 	hwqueue->progress_fence_mapped_address =
-		dxg_map_iospace((u64)command->hwqueue_progress_fence_cpuva,
+		dxg_map_iospace(&hwqueue->mapping_file,
+				(u64)command->hwqueue_progress_fence_cpuva,
 				PAGE_SIZE, PROT_READ | PROT_WRITE, true);
 	if (hwqueue->progress_fence_mapped_address == NULL) {
 		ret = -ENOMEM;

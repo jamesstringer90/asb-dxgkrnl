@@ -287,6 +287,7 @@ int dxgglobal_create_adapter(struct pci_dev *dev, guid_t *guid,
 	INIT_LIST_HEAD(&adapter->syncobj_list_head);
 	init_rwsem(&adapter->shared_resource_list_lock);
 	adapter->pci_dev = dev;
+	adapter->channel_id = *guid;
 	guid_to_luid(guid, &adapter->luid);
 
 	dxgglobal_acquire_adapter_list_lock(DXGLOCK_EXCL);
@@ -361,7 +362,7 @@ struct dxgprocess *dxgprocess_get_current(bool create)
 	mutex_lock(&dxgglobal->plistmutex);
 	list_for_each_entry(entry, &dxgglobal->plisthead, plistentry) {
 		/* All threads of a process have the same thread group ID */
-		if (entry->tgid == current->tgid) {
+		if (entry->tgid == current->tgid && entry->owner_mm == current->mm) {
 			if (kref_get_unless_zero(&entry->process_kref)) {
 				process = entry;
 				kref_get(&entry->process_mem_kref);
@@ -973,5 +974,5 @@ module_exit(dxg_drv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
-MODULE_VERSION("2.0.5.20261211");
+MODULE_VERSION("2.0.11.20261211");
 MODULE_INFO(upstream, "microsoft/WSL2-Linux-Kernel@a989171929bed4ea681be8d77333845ce1c1732a");

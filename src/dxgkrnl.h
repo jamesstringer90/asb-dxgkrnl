@@ -112,6 +112,7 @@ struct dxgpagingqueue {
 	struct d3dkmthandle	handle;
 	struct d3dkmthandle	syncobj_handle;
 	void			*mapped_address;
+	struct file		*mapping_file;
 };
 
 /*
@@ -166,6 +167,7 @@ struct dxgsyncobject {
 	struct dxgsharedsyncobject	*shared_owner;
 	/* CPU virtual address of the fence value for "device" syncobjects */
 	void				*mapped_address;
+	struct file			*mapping_file;
 	/* Handle in the process handle table */
 	struct d3dkmthandle		handle;
 	/* Cached handle of the device. Used to avoid device dereference. */
@@ -368,13 +370,21 @@ void dxgprocess_adapter_destroy(struct dxgprocess_adapter *adapter_info);
  * The structure represents a process, which opened the /dev/dxg device.
  * A corresponding object is created on the host.
  */
+struct dxg_render_client {
+	int (*submit)(struct dxg_render_client *, u32, u32, void __user *);
+	int (*control)(struct dxg_render_client *, u32, u32, void *);
+	void (*close)(struct dxg_render_client *);
+};
+
 struct dxgprocess {
+	struct mm_struct	*owner_mm;
+	struct dxgadapter	*render_adapter;
+	struct dxg_render_client render;
 	/*
 	 * Process list entry in dxgglobal.
 	 * Protected by the dxgglobal->plistmutex.
 	 */
 	struct list_head	plistentry;
-	pid_t			pid;
 	pid_t			tgid;
 	pid_t			vpid; /* pdi from the current namespace */
 	struct pid_namespace	*nspid; /* namespace id */
@@ -446,6 +456,7 @@ enum dxgadapter_state {
  * - adapter handle (struct d3dkmthandle)
  */
 struct dxgadapter {
+	guid_t			channel_id;
 	struct rw_semaphore	core_lock;
 	struct kref		adapter_kref;
 	/* Protects creation and destruction of dxgdevice objects */
@@ -599,6 +610,7 @@ struct dxghwqueue {
 	struct d3dkmthandle	handle;
 	struct d3dkmthandle	device_handle;
 	void			*progress_fence_mapped_address;
+	struct file		*mapping_file;
 };
 
 struct dxghwqueue *dxghwqueue_create(struct dxgcontext *ctx);
@@ -671,6 +683,7 @@ struct dxgsharedresource *dxgsharedresource_create(struct dxgadapter *adapter);
 int dxgk_shared_resource_info(struct file *file, u64 *adapter_luid,
 			     void **identity);
 int dxgk_get_render_adapter(u64 *adapter_luid);
+struct dxg_render_client *dxgk_render_open(void);
 int dxgk_current_shared_object_info(struct file *shared_file, u32 *device_handle,
 				   u32 *object_handle, u64 *adapter_luid);
 void dxgsharedresource_destroy(struct kref *refcount);
@@ -752,6 +765,7 @@ struct dxgallocation {
 	 * mapped to the CPU visible backing store in the IO space
 	 */
 	void				*cpu_address;
+	struct file			*mapping_file;
 	/* Describes pages for the existing sysmem allocation */
 	struct page			**pages;
 };
@@ -764,7 +778,8 @@ void dxgallocation_free_handle(struct dxgallocation *a);
 long dxgk_compat_ioctl(struct file *f, unsigned int p1, unsigned long p2);
 long dxgk_unlocked_ioctl(struct file *f, unsigned int p1, unsigned long p2);
 
-int dxg_unmap_iospace(void *va, u32 size);
+int dxg_unmap_iospace(struct dxgprocess *process, struct file **mapping_file,
+		      void *va, u32 size);
 /*
  * The convention is that VNBus instance id is a GUID, but the host sets
  * the lower part of the value to the host adapter LUID. The function
